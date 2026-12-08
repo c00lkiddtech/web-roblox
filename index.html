@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>webblox</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect x=%272%27 y=%272%27 width=%2728%27 height=%2728%27 rx=%278%27 fill=%27%233b82f6%27/%3E%3Cpath d=%27M12.5 10.2v11.6L22 16z%27 fill=%27%23fff%27/%3E%3C/svg%3E">
+  <!--
+    webblox as a single page. Everything but this file loads from the GitHub
+    repo through jsDelivr, behind the loading screen below.
+
+    Host this file with sw.js (the one-line service worker next to it) on any
+    HTTPS static host, e.g. GitHub Pages. No server-side headers are needed:
+    the service worker makes the page cross-origin isolated.
+
+    Settings: `ref` must match the one in sw.js. Pin both to a commit SHA for
+    a stable build (jsDelivr caches branch names for up to 12 hours).
+  -->
+  <script>
+    window.WEBBLOX = {
+      repo: "c00lkiddtech/web-roblox",
+      ref: "main",
+      // Wisp server for Roblox API traffic, e.g. "wss://your-server.example/wisp/".
+      // Empty: use ?wisp=…, or the address saved in this browser; if none
+      // works, the page asks for one.
+      wisp: "",
+      sw: "sw.js",
+      epoxy: "https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-transport@3.0.2/dist/index.mjs",
+    };
+    WEBBLOX.cdn = WEBBLOX.cdn || `https://cdn.jsdelivr.net/gh/${WEBBLOX.repo}@${WEBBLOX.ref}/public/`;
+  </script>
+  <style>
+    html, body { margin: 0; height: 100%; background: #111216; }
+    #boot { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; background: #111216; color: #eceef3;
+            font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; transition: opacity .35s ease; }
+    #boot.done { opacity: 0; pointer-events: none; }
+    #boot .card { width: min(340px, 84vw); text-align: center; }
+    #boot svg { width: 64px; height: 64px; display: block; margin: 0 auto 14px; }
+    #boot h1 { margin: 0 0 18px; font-size: 1.35rem; font-weight: 700; letter-spacing: .2px; }
+    #boot .bar { height: 6px; border-radius: 999px; background: #2c2f38; overflow: hidden; }
+    #boot .fill { height: 100%; width: 0; border-radius: inherit; background: #3b82f6; transition: width .2s ease; }
+    #boot .msg { margin: 12px 0 0; color: #9aa0ad; font-size: .88rem; min-height: 1.3em; }
+    #boot .err { color: #f87171; }
+    #boot button { margin-top: 14px; font: inherit; color: #fff; background: #3b82f6; border: 0; border-radius: 8px; padding: 7px 16px; cursor: pointer; }
+    /* Until player.css is in, keep the app's raw markup out of sight. */
+    body:not(.styled) > :not(#boot) { visibility: hidden; }
+  </style>
+  <script type="module">
+    const C = window.WEBBLOX;
+    const $ = (s) => document.querySelector(s);
+    const say = (text, isError = false) => {
+      const m = $("#boot .msg");
+      m.textContent = text;
+      m.classList.toggle("err", isError);
+    };
+    const bar = (fraction) => ($("#boot .fill").style.width = `${Math.round(Math.min(1, fraction) * 100)}%`);
+
+    // Every file the app needs from jsDelivr. Fetched up front (revalidated, so
+    // a fresh copy lands in the browser cache) before anything runs.
+    const FILES = [
+      "player.css", "player.js", "relay.js", "launcher.js", "session.js", "join.js", "cookies.js",
+      "extensions.js", "engine-install.js", "engine-panel.js", "sw.js",
+    ].map((f) => C.cdn + f).concat(C.epoxy);
+
+    // On hosts without COOP/COEP headers the service worker adds them; the
+    // first visit installs it and reloads once.
+    async function isolate() {
+      const KEY = "webblox:isolation-reload";
+      if (window.crossOriginIsolated) {
+        sessionStorage.removeItem(KEY);
+        return true;
+      }
+      if (window.top !== window) throw new Error("The player can't run inside a frame. Open it in its own tab.");
+      if (!("serviceWorker" in navigator)) throw new Error("This browser doesn't support service workers, which the player needs. Use a normal (not private) window over HTTPS.");
+      if (sessionStorage.getItem(KEY)) {
+        sessionStorage.removeItem(KEY);
+        throw new Error("The browser didn't allow cross-origin isolation. Open the page over HTTPS (or localhost) in a normal, non-private window.");
+      }
+      say("Setting up…");
+      await navigator.serviceWorker.register(C.sw, { scope: "./", updateViaCache: "none" });
+      await navigator.serviceWorker.ready;
+      if (!navigator.serviceWorker.controller) {
+        await new Promise((r) => {
+          navigator.serviceWorker.addEventListener("controllerchange", r, { once: true });
+          setTimeout(r, 3000);
+        });
+      }
+      sessionStorage.setItem(KEY, "1");
+      location.reload();
+      return false;
+    }
+
+    async function fetchOne(url, onProgress) {
+      let lastErr;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const res = await fetch(url, { cache: "no-cache", mode: "cors", credentials: "omit" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const total = Number(res.headers.get("content-length")) || 0;
+          const reader = res.body.getReader();
+          let got = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            got += value.byteLength;
+            if (total) onProgress(Math.min(got / total, 0.99));
+          }
+          onProgress(1);
+          return;
+        } catch (err) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+        }
+      }
+      throw new Error(`${url.split("/").pop()}: ${lastErr?.message ?? lastErr}`);
+    }
+
+    async function preload() {
+      const parts = FILES.map(() => 0);
+      let done = 0;
+      const update = () => {
+        bar(parts.reduce((a, b) => a + b, 0) / FILES.length);
+        say(`Loading webblox… ${done} of ${FILES.length} files`);
+      };
+      update();
+      await Promise.all(FILES.map((url, i) => fetchOne(url, (f) => {
+        parts[i] = f;
+        update();
+      }).then(() => {
+        done++;
+        update();
+      })));
+    }
+
+    function addStyles() {
+      return new Promise((resolve, reject) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = C.cdn + "player.css";
+        link.onload = resolve;
+        link.onerror = () => reject(new Error("player.css didn't load"));
+        document.head.append(link);
+      });
+    }
+
+    async function start() {
+      $("#boot button")?.remove();
+      try {
+        if (!(await isolate())) return;
+        await preload();
+        say("Starting…");
+        await addStyles();
+        document.body.classList.add("styled");
+        await import(C.cdn + "player.js");
+        bar(1);
+        $("#boot").classList.add("done");
+        setTimeout(() => $("#boot")?.remove(), 450);
+      } catch (err) {
+        console.error("[webblox]", err);
+        say(`Couldn't load webblox: ${err.message}`, true);
+        const retry = document.createElement("button");
+        retry.textContent = "Try again";
+        retry.onclick = start;
+        $("#boot .card").append(retry);
+      }
+    }
+    start();
+  </script>
+</head>
+<body>
+  <div id="boot" role="status" aria-live="polite">
+    <div class="card">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="8" fill="#3b82f6"/><path d="M12.5 10.2v11.6L22 16z" fill="#fff"/></svg>
+      <h1>webblox</h1>
+      <div class="bar"><div class="fill"></div></div>
+      <p class="msg">Loading webblox…</p>
+    </div>
+  </div>
+
+  <!-- Engine surface. Every id below is looked up by WasmPlayer.js. -->
+  <canvas id="canvas" tabindex="-1"></canvas>
+  <div id="input-container" aria-hidden="true">
+    <textarea id="input-textarea" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+    <input id="input-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+  </div>
+  <div id="engine-info" hidden>
+    <span id="server"></span>
+    <span id="proxyenabled"></span>
+  </div>
+
+  <section id="loading-overlay" aria-busy="true" aria-label="Loading Roblox">
+    <div class="loading-bg"><img id="loading-background-image" alt=""></div>
+    <div class="loading-card">
+      <div id="loading-icon-shell"><img id="loading-experience-icon" alt=""></div>
+      <h2 id="loading-experience-title"></h2>
+      <p class="loading-byline">
+        <span id="loading-experience-creator"></span>
+        <span id="loading-verified-badge" hidden title="Verified">✔</span>
+      </p>
+      <p id="status" role="status">Loading…</p>
+      <progress id="engine-progress" max="1" value="0" hidden></progress>
+      <button id="loading-cancel" type="button">Cancel</button>
+      <div class="loading-error-panel" hidden role="alert">
+        <h3 id="loading-error-title"></h3>
+        <p id="loading-error-message"></p>
+        <p id="loading-error-code"></p>
+        <button id="loading-error-leave" type="button">Leave</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="launcher" class="app" hidden>
+    <header class="topbar">
+      <button class="icon-btn menu-toggle" type="button" data-role="menu-toggle" aria-label="Menu">☰</button>
+      <a class="brand" href="#home" aria-label="webblox home">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="8" fill="var(--accent)"/><path d="M12.5 10.2v11.6L22 16z" fill="#fff"/></svg>
+        <span>webblox</span>
+      </a>
+      <nav class="topnav" aria-label="Sections">
+        <a href="#charts">Charts</a>
+        <a href="#favorites">Favorites</a>
+        <a href="#recent">Recently played</a>
+      </nav>
+      <form role="search" class="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <input name="q" type="search" placeholder="Search games, or paste a game link" autocomplete="off" aria-label="Search games or paste a game link">
+      </form>
+      <div class="user" data-role="user"></div>
+      <a class="icon-btn" href="#settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></a>
+    </header>
+
+    <nav class="side" aria-label="Main">
+      <a href="#home" data-view="home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.2 12 4.5l8 6.7V20h-5.3v-5.4H9.3V20H4z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>Home</a>
+      <a href="#friends" data-view="friends"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8.5" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="17" cy="9.5" r="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M17.5 14.2c2 .4 3.2 2 3.6 4.3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>Friends</a>
+      <a href="#favorites" data-view="favorites"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.3L12 16l-4.9 2.6 1.1-5.3-4-3.7 5.4-.6z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>Favorites</a>
+      <a href="#recent" data-view="recent"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>Recently played</a>
+      <a href="#charts" data-view="charts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V5M19 20v-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Charts</a>
+      <hr>
+      <span class="side-label">On roblox.com</span>
+      <a href="https://www.roblox.com/users/profile" target="_blank" rel="noopener">Profile ↗</a>
+      <a href="https://www.roblox.com/my/messages" target="_blank" rel="noopener">Messages ↗</a>
+      <a href="https://www.roblox.com/my/avatar" target="_blank" rel="noopener">Avatar ↗</a>
+      <a href="https://www.roblox.com/users/inventory" target="_blank" rel="noopener">Inventory ↗</a>
+      <a href="https://www.roblox.com/trades" target="_blank" rel="noopener">Trade ↗</a>
+      <a href="https://www.roblox.com/communities" target="_blank" rel="noopener">Communities ↗</a>
+      <hr>
+      <a href="#settings" data-view="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="10" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>Settings</a>
+      <span class="relay-pill"><span class="live"></span>Roblox traffic relayed, encrypted</span>
+    </nav>
+
+    <main class="main" data-role="view"></main>
+
+    <div hidden data-role="settings-home">
+      <div class="settings" data-role="settings">
+    <section id="engine" class="ext" hidden aria-labelledby="engine-title">
+      <h2 id="engine-title">Roblox engine</h2>
+      <p class="ext-about">Roblox's official web client. It downloads straight from Roblox into this browser's storage, so the site doesn't host it.</p>
+      <p data-role="engine-status" role="status">Checking…</p>
+      <progress data-role="engine-progress" max="1" value="0" hidden></progress>
+      <div class="row">
+        <button type="button" data-role="engine-install">Install engine</button>
+        <button type="button" data-role="engine-remove" hidden>Remove from this browser</button>
+      </div>
+      <p data-role="engine-error" class="error" aria-live="polite"></p>
+    </section>
+
+    <section id="extensions" class="ext" hidden aria-labelledby="ext-title">
+      <h2 id="ext-title">RoValra <span class="tag">unofficial port</span></h2>
+      <p class="ext-about">Adds RoValra's roblox.com features to this site's Scramjet browser. Downloads the source from GitHub, builds it on this server, and removes the branding images its GPL-3.0 licence excludes. Not affiliated with RoValra or Roblox.</p>
+      <p data-role="ext-status" role="status">Checking…</p>
+      <button type="button" data-role="ext-install">Download RoValra</button>
+      <form data-role="ext-token" hidden>
+        <input name="token" type="password" autocomplete="off" placeholder="Admin token" aria-label="Admin token">
+        <button type="submit">Use token</button>
+      </form>
+      <p data-role="ext-error" class="error" aria-live="polite"></p>
+      <ol data-role="ext-steps" class="ext-steps" hidden></ol>
+      <div data-role="ext-report" class="ext-report" hidden></div>
+      <details data-role="ext-logbox" hidden><summary>Build log</summary><pre data-role="ext-log"></pre></details>
+    </section>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="signin">
+    <form method="dialog">
+      <h2>Sign in to Roblox</h2>
+      <p data-role="reason" hidden></p>
+      <p>If this site has a proxy browser, sign in to roblox.com there (choose “Email me a one-time code”), then press Sign in.</p>
+      <p>Or paste your <code>.ROBLOSECURITY</code> cookie. It stays in this browser and is only sent to Roblox, encrypted end to end.</p>
+      <input name="cookie" type="password" autocomplete="off" spellcheck="false" aria-label=".ROBLOSECURITY value (optional)">
+      <p data-role="error" class="error" aria-live="polite"></p>
+      <menu>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button type="submit">Sign in</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <section id="fatal" hidden role="alert">
+    <h1></h1>
+    <p></p>
+  </section>
+</body>
+</html>

@@ -36,8 +36,28 @@ self.addEventListener("message", (event) => {
   }
 });
 
+// Pages from hosts that can't send COOP/COEP (GitHub Pages, any static
+// host) get them from here, which makes the page cross-origin isolated.
+const ISOLATION_HEADERS = {
+  "cross-origin-opener-policy": "same-origin",
+  "cross-origin-embedder-policy": "require-corp",
+  "cross-origin-resource-policy": "same-origin",
+};
+async function isolatedPage(req) {
+  const res = await fetch(req);
+  if (res.type === "opaqueredirect" || res.status === 0) return res;
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(ISOLATION_HEADERS)) headers.set(k, v);
+  const nullBody = res.status === 204 || res.status === 205 || res.status === 304;
+  return new Response(nullBody ? null : res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
+  if (event.request.mode === "navigate" && url.origin === self.location.origin && url.href.startsWith(self.registration.scope)) {
+    event.respondWith(isolatedPage(event.request));
+    return;
+  }
   if (url.href.startsWith(ENGINE_BASE) && (event.request.method === "GET" || event.request.method === "HEAD")) {
     event.respondWith(engineFile(event.request));
     return;
@@ -147,10 +167,15 @@ async function engineFile(req) {
   const url = new URL(req.url);
   url.search = "";
   url.hash = "";
-  const rel = decodeURIComponent(url.href.slice(ENGINE_BASE.length));
+  let rel = decodeURIComponent(url.href.slice(ENGINE_BASE.length));
   if (!rel || rel.split("/").some((s) => s === "" || s === "." || s === "..")) return missing();
-  // The loader probes WebClient.wasm.br / .gz first; the browser copy is plain.
-  if (/\.wasm\.(br|gz)$/.test(rel)) return missing();
+  // The loader asks for WebClient.wasm.br first and keeps any answer whose
+  // bytes are WASM, so answer that first request with the unpacked engine
+  // (no 404s, no extra round trips).
+  if (/^WebClient\.wasm\.(br|gz)$/.test(rel)) {
+    rel = "WebClient.wasm";
+    url.href = ENGINE_BASE + rel;
+  }
 
   const cache = await caches.open(ENGINE_CACHE_PREFIX + meta.upload);
   const hit = await cache.match(url.href);

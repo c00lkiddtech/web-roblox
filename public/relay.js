@@ -26,7 +26,7 @@ export class Relay {
    * @param {{ wisp: string, jar: CookieJar, target?: {placeId: string, gameId: string} | null,
    *           timeoutMs?: number, epoxyUrl?: string, transport?: object }} opts
    */
-  constructor({ wisp, jar, target = null, timeoutMs = 30_000, epoxyUrl = new URL("epoxy.mjs", import.meta.url).href, transport }) {
+  constructor({ wisp, jar, target = null, timeoutMs = 30_000, epoxyUrl = globalThis.WEBBLOX?.epoxy ?? new URL("epoxy.mjs", import.meta.url).href, transport }) {
     this.wisp = wisp;
     this.jar = jar;
     this.target = target;
@@ -132,15 +132,21 @@ export class Relay {
   }
 }
 
+const WISP_URL = /^wss?:\/\/[^\s]+$/i;
+
 /**
  * Picks the Wisp server: ?wisp=wss://… (remembered for later visits), then a
- * remembered one, then /wisp/ on this host.
+ * remembered one, then the page's configured default (window.WEBBLOX.wisp),
+ * then /wisp/ on this host.
  */
-export function chooseWisp(location, storage, key = "webblox:wisp") {
+export function chooseWisp(location, storage, key = "webblox:wisp", fallback = globalThis.WEBBLOX?.wisp) {
   const url = new URL(location.href);
   const given = url.searchParams.get("wisp");
-  if (given && /^wss?:\/\/[^\s]+$/i.test(given)) storage.setItem(key, given);
+  if (given && WISP_URL.test(given)) storage.setItem(key, given);
   const saved = storage.getItem(key);
-  if (saved && /^wss?:\/\/[^\s]+$/i.test(saved)) return saved;
+  if (saved && WISP_URL.test(saved)) return saved;
+  if (fallback && WISP_URL.test(fallback)) return fallback;
   return `${url.protocol === "https:" ? "wss" : "ws"}://${url.host}/wisp/`;
 }
+
+export const isWispUrl = (s) => WISP_URL.test(String(s ?? "").trim());

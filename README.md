@@ -59,6 +59,34 @@ Roblox hosts, over TLS that ends in the browser. The Wisp server sees
 ciphertext only. Anyone who controls the server can still change the page's
 JavaScript, so only sign in on a deployment you trust.
 
+## Single-file version (static hosting, code from jsDelivr)
+
+`index.html` at the top of this repo is the whole player as one page: its
+markup is inline and everything else loads from this repo through jsDelivr
+(`cdn.jsdelivr.net/gh/c00lkiddtech/web-roblox@<ref>/public/…`), plus epoxy
+from jsDelivr's npm mirror. Next to it, `sw.js` is a one-line service worker
+that loads `public/sw.js` the same way. Browsers only accept a service worker
+from the page's own site, so these two files go together.
+
+Before anything runs, a loading screen fetches every app file from jsDelivr
+(code, styles, epoxy, the service worker) with a progress bar, then starts
+the app fully styled. If a file can't be fetched it says which one and offers
+**Try again**.
+
+Host them on any HTTPS static host, e.g. GitHub Pages (Settings → Pages →
+deploy from `main`, root): the player is then at
+`https://c00lkiddtech.github.io/web-roblox/`. No server headers are needed:
+on the first visit the service worker installs, the page reloads once, and
+the worker serves it with COOP/COEP so it's cross-origin isolated.
+
+It still needs a Wisp server for Roblox's API traffic (this repo's
+`npm start` serves one at `/wisp/`). Set `wisp` in `index.html`, open the page
+with `?wisp=wss://…`, or enter one when the page asks. RoValra's install
+button needs the Node server, so it's hidden on static hosts.
+
+`ref` in `index.html` and in `sw.js` must match. jsDelivr caches branch names
+for up to 12 hours; pin both to a commit SHA for a stable build.
+
 ## How it works
 
 ```
@@ -77,6 +105,7 @@ engine ──WebTransport (direct)──► *.qdmux.roblox.com  (game traffic)
 | `public/engine-install.js`, `engine-panel.js` | Installs the engine from Roblox's CDN into the browser's Cache Storage (once per browser, ~24 MB download, ~36 MB stored), pins its flags, and the launcher card to install, update or remove it. |
 | `server/rovalra-api.mjs` | `/play/api/rovalra`: status, start an install, and a progress event stream for the launcher panel. |
 | `server/index.mjs` | HTTP server plus a Wisp endpoint limited to Roblox hosts on 443 (no UDP, no raw IPs), so it isn't an open proxy. |
+| `index.html`, `sw.js` (top level) | The single-file version for static hosting; loads everything else from jsDelivr. |
 | `public/index.html`, `player.css` | Host page. Every element id the engine looks up is here; keep them. |
 | `public/player.js` | Boot: isolation check, service worker, relay, session, renderer choice, then sets `window.__wasmLoaderContext` and loads `WasmPlayer.js`. |
 | `public/sw.js` | Serves the engine from the browser's copy, and catches the engine's cross-origin Roblox requests and hands them to the page. Adds CORS + CORP so the engine can read `x-csrf-token`. |

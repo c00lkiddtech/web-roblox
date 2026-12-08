@@ -22,8 +22,12 @@ const SMALL_FILES = ["WasmPlayer.js", "WebClient.js", "audio-processor-fast.js",
 const VERSION_API = "https://clientsettings.roblox.com/v2/client-version/WebClientApp";
 const FLAGS_API = "https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp";
 const ATTEMPTS = 3;
+// WebClient.wasm unpacked / Brotli-packed, measured on 0.749 (104.1 MB / 23.9 MB).
+const BROTLI_RATIO = 4.35;
 
-const scopeUrl = () => new URL("./", import.meta.url);
+// Engine files live beside the page (the service worker's scope), not beside
+// this module, which may be served from a CDN such as jsDelivr.
+const scopeUrl = () => new URL("./", globalThis.location?.href ?? import.meta.url);
 export const engineUrl = (path) => new URL(`engine/${String(path).replace(/^\/+/, "")}`, scopeUrl()).href;
 const metaKey = () => engineUrl("__installed.json");
 const cdnUrl = (upload, path) => `https://setup.rbxcdn.com/webclient/${upload}-RobloxWebClient/${String(path).replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/")}`;
@@ -80,14 +84,21 @@ const counter = (onBytes) => new TransformStream({
  * Downloads the engine's WebClient.wasm (Brotli copy when the CDN has one)
  * and returns it gzip-compressed for storage, with its unpacked size.
  */
-export async function fetchCompressedWasm(upload, { signal, onBytes = () => {} } = {}) {
+export async function fetchCompressedWasm(upload, { signal, onBytes = () => {}, onSize = () => {} } = {}) {
   let res;
+  let ratio = BROTLI_RATIO;
   try {
     res = await getWithRetry(cdnUrl(upload, "WebClient.wasm.br"), signal);
   } catch (e) {
     if (e.status !== 403 && e.status !== 404) throw e;
     res = await getWithRetry(cdnUrl(upload, "WebClient.wasm"), signal);
+    ratio = 1;
   }
+  // Progress counts unpacked bytes, but only the packed size is known up
+  // front; scale it by the usual Brotli ratio for this file (the bar holds at
+  // 99% until the download really ends).
+  const packedSize = Number(res.headers.get("content-length")) || 0;
+  if (packedSize) onSize(Math.round(packedSize * ratio));
   // fetch() has already undone the Brotli encoding; these are raw WASM bytes.
   let raw = 0;
   const packed = res.body
@@ -117,18 +128,16 @@ export async function installEngine({ relay, upload, onProgress = () => {}, sign
   }
 
   const cache = await caches.open(ENGINE_CACHE_PREFIX + target.upload);
-  // Progress counts unpacked bytes; the raw size comes from a HEAD of the plain file.
-  const progress = { phase: "download", done: 0, total: 0 };
-  try {
-    const head = await fetch(cdnUrl(target.upload, "WebClient.wasm"), { method: "HEAD", mode: "cors", credentials: "omit" });
-    progress.total = Number(head.headers.get("content-length")) || 0;
-  } catch {}
-  if (!progress.total) progress.total = 105e6;
+  // Progress counts unpacked bytes of WebClient.wasm; the total is refined
+  // once the download's size is known.
+  const progress = { phase: "download", done: 0, total: 105e6 };
   let lastReport = 0;
   const report = (force) => {
     if (force || Date.now() - lastReport > 150) {
       lastReport = Date.now();
-      onProgress({ ...progress, total: Math.max(progress.total, progress.done) });
+      const total = Math.max(progress.total, progress.done);
+      const done = progress.phase === "download" ? Math.min(progress.done, total * 0.99) : progress.done;
+      onProgress({ ...progress, done, total });
     }
   };
   report(true);
@@ -156,6 +165,9 @@ export async function installEngine({ relay, upload, onProgress = () => {}, sign
       onBytes: (n) => {
         progress.done += n;
         report();
+      },
+      onSize: (n) => {
+        progress.total = n;
       },
     });
     await cache.put(wasmKey, new Response(blob, {

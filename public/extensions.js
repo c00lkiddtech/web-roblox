@@ -1,7 +1,9 @@
 // Launcher panel: download/install the RoValra port on this server and show
 // what happened. Talks to /play/api/rovalra (server/rovalra-api.mjs).
 
-const API = new URL("api/rovalra", new URL("./", import.meta.url)).href;
+// The install API is part of the Node server; on a static host it doesn't
+// exist and the panel stays hidden.
+const API = new URL("api/rovalra", new URL("./", location.href)).href;
 const TOKEN_KEY = "webblox:admin-token";
 const STEPS = [
   ["clone", "Download source"],
@@ -63,7 +65,6 @@ export function startExtensionsPanel(root) {
   let timer = null;
   let startedAt = 0;
   let current = null;
-  root.hidden = false;
 
   function renderSteps(active, state) {
     steps.replaceChildren(...STEPS.map(([id, label]) => {
@@ -192,8 +193,18 @@ export function startExtensionsPanel(root) {
   }
 
   async function refresh() {
+    // The single-file page (window.WEBBLOX) runs on static hosts, which have
+    // no install API: keep the panel hidden without asking.
+    if (globalThis.WEBBLOX) {
+      root.hidden = true;
+      return;
+    }
     try {
       const res = await fetch(API, { headers: headers() });
+      if (!res.ok || !(res.headers.get("content-type") ?? "").includes("json")) {
+        root.hidden = true;
+        return;
+      }
       const { status, job, permission } = await res.json();
       renderStatus(status);
       if (!permission.allowed && permission.needsToken) {
@@ -212,6 +223,7 @@ export function startExtensionsPanel(root) {
     }
   }
 
+  root.hidden = false;
   button.addEventListener("click", () => install().catch((e) => (errorLine.textContent = e.message)));
   tokenForm.addEventListener("submit", (e) => {
     e.preventDefault();

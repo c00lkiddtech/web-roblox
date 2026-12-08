@@ -12,16 +12,18 @@ import { browserEngine, formatMB, installEngine } from "./engine-install.js";
 import { describeProgress, startEnginePanel } from "./engine-panel.js";
 import { startExtensionsPanel } from "./extensions.js";
 import { startLauncher } from "./launcher.js";
-import { chooseWisp, Relay } from "./relay.js";
+import { chooseWisp, isWispUrl, Relay } from "./relay.js";
 import { askForSession, ensureSession, whoAmI } from "./session.js";
 
 const JAR_KEY = "webblox:cookies";
 const $ = (id) => document.getElementById(id);
 
-function fatal(title, message) {
+function fatal(title, message, extra = null) {
   const panel = $("fatal");
   panel.querySelector("h1").textContent = title;
   panel.querySelector("p").textContent = message;
+  panel.querySelector("form")?.remove();
+  if (extra) panel.append(extra);
   panel.hidden = false;
   $("launcher").hidden = true;
   $("loading-overlay").hidden = true;
@@ -35,17 +37,31 @@ function say(text) {
 
 async function takeControl() {
   if (!("serviceWorker" in navigator)) fatal("Not supported", "This browser has no service workers, which the player needs.");
-  await navigator.serviceWorker.register(new URL("sw.js", location.href), { scope: "./" });
+  // updateViaCache "none": update checks always fetch sw.js and what it
+  // imports fresh, so new code reaches browsers even through CDN caching.
+  await navigator.serviceWorker.register(new URL(globalThis.WEBBLOX?.sw ?? "sw.js", location.href), { scope: "./", updateViaCache: "none" });
   await navigator.serviceWorker.ready;
-  if (navigator.serviceWorker.controller) return navigator.serviceWorker.controller;
-  // First visit: the worker claims this page on activation.
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("service worker never took control")), 8000);
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      clearTimeout(timer);
-      resolve(navigator.serviceWorker.controller);
-    }, { once: true });
-  });
+  if (!navigator.serviceWorker.controller) {
+    // First visit: the worker claims this page when it activates.
+    await new Promise((resolve) => {
+      navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
+      setTimeout(resolve, 4000);
+    });
+  }
+  const KEY = "webblox:control-reload";
+  if (navigator.serviceWorker.controller) {
+    sessionStorage.removeItem(KEY);
+    return navigator.serviceWorker.controller;
+  }
+  // A hard reload (Shift-reload) bypasses the worker for this page load;
+  // a normal reload puts it back in control. Do that once.
+  if (!sessionStorage.getItem(KEY)) {
+    sessionStorage.setItem(KEY, "1");
+    location.reload();
+    await new Promise(() => {});
+  }
+  sessionStorage.removeItem(KEY);
+  throw new Error("the service worker isn't controlling this page; reload it normally");
 }
 
 function serveRelay(relay) {
@@ -152,7 +168,58 @@ async function bootEngine(params) {
   });
 }
 
+/** A small form to set the Wisp server, shown when it can't be reached. */
+function wispForm(current) {
+  const form = document.createElement("form");
+  form.className = "wisp-form";
+  const input = document.createElement("input");
+  input.type = "url";
+  input.placeholder = "wss://your-server/wisp/";
+  input.value = current;
+  input.setAttribute("aria-label", "Wisp server URL");
+  const button = document.createElement("button");
+  button.type = "submit";
+  button.textContent = "Use this server";
+  form.append(input, button);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!isWispUrl(input.value)) {
+      input.setCustomValidity("Enter a ws:// or wss:// address");
+      input.reportValidity();
+      return;
+    }
+    localStorage.setItem("webblox:wisp", input.value.trim());
+    location.reload();
+  });
+  return form;
+}
+
+/**
+ * On a host that can't send COOP/COEP headers (GitHub Pages, any static
+ * host), the service worker adds them. The first visit isn't isolated yet:
+ * install the worker, then reload once so it serves the page.
+ */
+async function isolateViaServiceWorker() {
+  const KEY = "webblox:isolation-reload";
+  if (window.crossOriginIsolated) {
+    sessionStorage.removeItem(KEY);
+    return;
+  }
+  if (window.top !== window) fatal("Open in its own tab", "The player can't run inside a frame. Open it in a new tab.");
+  if (!("serviceWorker" in navigator)) fatal("Not supported", "This browser has no service workers, which the player needs.");
+  if (sessionStorage.getItem(KEY)) {
+    sessionStorage.removeItem(KEY);
+    fatal("Couldn't isolate the page", "The browser didn't let the service worker turn on cross-origin isolation. Serve the page over HTTPS (or localhost), and don't open it in a private window.");
+  }
+  say("Setting up…");
+  await takeControl().catch((e) => fatal("Couldn't start", e.message));
+  sessionStorage.setItem(KEY, "1");
+  location.reload();
+  await new Promise(() => {}); // wait for the reload
+}
+
 async function main() {
+  await isolateViaServiceWorker();
   if (!window.crossOriginIsolated) {
     fatal("Open in its own tab",
       window.top !== window
@@ -177,7 +244,13 @@ async function main() {
   controller.postMessage({ type: "webblox:ready" });
   addEventListener("pagehide", () => navigator.serviceWorker.controller?.postMessage({ type: "webblox:bye" }));
   say(`Loading the secure transport (Wisp: ${wisp})…`);
-  await relay.transport.catch((e) => fatal("Can't reach the Wisp server", `${wisp}: ${e.message ?? e}`));
+  await relay.transport.catch((e) => fatal("Can't reach the Wisp server", `${wisp}: ${e.message ?? e}. Enter a working Wisp server:`, wispForm(wisp)));
+  // Make sure Roblox is reachable through this Wisp server before going on.
+  try {
+    await relay.send({ url: "https://www.roblox.com/robots.txt", method: "GET" });
+  } catch (e) {
+    fatal("Can't reach Roblox through the Wisp server", `${wisp}: ${e.message}. Enter a working Wisp server:`, wispForm(wisp));
+  }
   say("Ready.");
 
   const dialog = $("signin");
