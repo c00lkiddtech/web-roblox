@@ -84,8 +84,9 @@ It still needs a Wisp server for Roblox's API traffic (this repo's
 with `?wisp=wss://…`, or enter one when the page asks. RoValra's install
 button needs the Node server, so it's hidden on static hosts.
 
-`ref` in `index.html` and in `sw.js` must match. jsDelivr caches branch names
-for up to 12 hours; pin both to a commit SHA for a stable build.
+`ref` in `index.html` and in `sw.js` must match. Use a commit SHA, not a
+branch name: jsDelivr caches branch URLs like `@main` for up to 12 hours, so
+browsers can get old files after a push. A commit URL never changes.
 
 ## How it works
 
