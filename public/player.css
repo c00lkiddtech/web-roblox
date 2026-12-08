@@ -151,9 +151,10 @@ dialog p { color: var(--dim); font-size: .92rem; }
 dialog input { width: 100%; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
 dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin: 14px 0 0; }
 .error { color: #f87171 !important; min-height: 1.2em; }
-#fatal { position: fixed; inset: 0; display: grid; place-content: center; text-align: center; padding: 24px; z-index: 30; background: var(--bg); }
+#fatal { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; z-index: 30; background: var(--bg); }
+#fatal h1 { margin: 0 0 10px; font-size: clamp(1.4rem, 4vw, 2rem); }
 #fatal[hidden] { display: none; }
-#fatal p { color: var(--dim); max-width: 520px; }
+#fatal p { color: var(--dim); max-width: 520px; margin: 0; overflow-wrap: anywhere; }
 
 /* RoValra panel */
 .ext { margin-top: 36px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); max-width: 720px; }
@@ -186,5 +187,5 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); margin: 8px 0 
 .ext .row { display: flex; gap: 8px; flex-wrap: wrap; }
 
 /* Wisp server form on the error screen */
-.wisp-form { display: flex; gap: 8px; margin-top: 14px; width: min(520px, 90vw); }
+.wisp-form { display: flex; gap: 8px; margin-top: 18px; width: min(520px, 90vw); }
 .wisp-form input { flex: 1; font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }

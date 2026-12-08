@@ -12,7 +12,7 @@ import { browserEngine, formatMB, installEngine } from "./engine-install.js";
 import { describeProgress, startEnginePanel } from "./engine-panel.js";
 import { startExtensionsPanel } from "./extensions.js";
 import { startLauncher } from "./launcher.js";
-import { chooseWisp, isWispUrl, Relay } from "./relay.js";
+import { isWispUrl, Relay, wispCandidates } from "./relay.js";
 import { askForSession, ensureSession, whoAmI } from "./session.js";
 
 const JAR_KEY = "webblox:cookies";
@@ -231,7 +231,7 @@ async function main() {
   const jar = CookieJar.fromJSON(localStorage.getItem(JAR_KEY) ?? "[]");
   jar.onchange = () => localStorage.setItem(JAR_KEY, JSON.stringify(jar));
 
-  const wisp = chooseWisp(location, localStorage);
+  const candidates = wispCandidates(location, localStorage);
   if (params.has("wisp")) {
     params.delete("wisp");
     history.replaceState(history.state, "", params.size ? `?${params}` : location.pathname);
@@ -239,18 +239,39 @@ async function main() {
 
   say("Connecting…");
   const controller = await takeControl().catch((e) => fatal("Couldn't start", e.message));
-  const relay = new Relay({ wisp, jar });
+  if (!candidates.length) {
+    fatal("Connect a Wisp server", "webblox reaches Roblox through a Wisp server. Enter its address:", wispForm(""));
+  }
+
+  // Use the first Wisp server that actually reaches Roblox, and remember it.
+  let relay = null;
+  let wisp = "";
+  let lastError = null;
+  for (const candidate of candidates) {
+    say(`Connecting to ${new URL(candidate.replace(/^ws/, "http")).host}…`);
+    const attempt = new Relay({ wisp: candidate, jar, timeoutMs: 12_000 });
+    try {
+      await attempt.transport;
+      await attempt.send({ url: "https://www.roblox.com/robots.txt", method: "GET" });
+      relay = attempt;
+      wisp = candidate;
+      break;
+    } catch (e) {
+      lastError = e;
+      console.warn(`[webblox] Wisp server ${candidate} didn't work: ${e?.message ?? e}`);
+    }
+  }
+  if (!relay) {
+    const tried = candidates.map((c) => new URL(c.replace(/^ws/, "http")).host).join(", ");
+    console.error("[webblox] no Wisp server worked:", lastError);
+    fatal("Can't reach Roblox", `None of the Wisp servers worked (${tried}). Check that yours is running, or enter another:`, wispForm(globalThis.WEBBLOX?.wisp ?? candidates[0] ?? ""));
+  }
+  if (localStorage.getItem("webblox:wisp") !== wisp && wisp !== globalThis.WEBBLOX?.wisp) localStorage.setItem("webblox:wisp", wisp);
+  if (wisp === globalThis.WEBBLOX?.wisp) localStorage.removeItem("webblox:wisp");
+  relay.timeoutMs = 30_000;
   serveRelay(relay);
   controller.postMessage({ type: "webblox:ready" });
   addEventListener("pagehide", () => navigator.serviceWorker.controller?.postMessage({ type: "webblox:bye" }));
-  say(`Loading the secure transport (Wisp: ${wisp})…`);
-  await relay.transport.catch((e) => fatal("Can't reach the Wisp server", `${wisp}: ${e.message ?? e}. Enter a working Wisp server:`, wispForm(wisp)));
-  // Make sure Roblox is reachable through this Wisp server before going on.
-  try {
-    await relay.send({ url: "https://www.roblox.com/robots.txt", method: "GET" });
-  } catch (e) {
-    fatal("Can't reach Roblox through the Wisp server", `${wisp}: ${e.message}. Enter a working Wisp server:`, wispForm(wisp));
-  }
   say("Ready.");
 
   const dialog = $("signin");

@@ -135,18 +135,29 @@ export class Relay {
 const WISP_URL = /^wss?:\/\/[^\s]+$/i;
 
 /**
- * Picks the Wisp server: ?wisp=wss://… (remembered for later visits), then a
- * remembered one, then the page's configured default (window.WEBBLOX.wisp),
- * then /wisp/ on this host.
+ * The Wisp servers to try, best first: ?wisp=wss://… (remembered for later
+ * visits), the one remembered in this browser, the page's built-in default
+ * (window.WEBBLOX.wisp), and, when served by the Node server, /wisp/ on this
+ * host. A static host (GitHub Pages) can't run Wisp, so it's never guessed.
  */
-export function chooseWisp(location, storage, key = "webblox:wisp", fallback = globalThis.WEBBLOX?.wisp) {
+export function wispCandidates(location, storage, key = "webblox:wisp", fallback = globalThis.WEBBLOX?.wisp) {
   const url = new URL(location.href);
+  const list = [];
   const given = url.searchParams.get("wisp");
-  if (given && WISP_URL.test(given)) storage.setItem(key, given);
+  if (given && WISP_URL.test(given)) {
+    storage.setItem(key, given);
+    list.push(given);
+  }
   const saved = storage.getItem(key);
-  if (saved && WISP_URL.test(saved)) return saved;
-  if (fallback && WISP_URL.test(fallback)) return fallback;
-  return `${url.protocol === "https:" ? "wss" : "ws"}://${url.host}/wisp/`;
+  if (saved && WISP_URL.test(saved)) list.push(saved);
+  if (fallback && WISP_URL.test(fallback)) list.push(fallback);
+  if (!globalThis.WEBBLOX) list.push(`${url.protocol === "https:" ? "wss" : "ws"}://${url.host}/wisp/`);
+  return [...new Set(list)];
+}
+
+/** The first candidate (kept for callers that want a single answer). */
+export function chooseWisp(location, storage, key = "webblox:wisp", fallback = globalThis.WEBBLOX?.wisp) {
+  return wispCandidates(location, storage, key, fallback)[0] ?? "";
 }
 
 export const isWispUrl = (s) => WISP_URL.test(String(s ?? "").trim());

@@ -21,10 +21,9 @@
     window.WEBBLOX = {
       repo: "c00lkiddtech/web-roblox",
       ref: "main",
-      // Wisp server for Roblox API traffic, e.g. "wss://your-server.example/wisp/".
-      // Empty: use ?wisp=…, or the address saved in this browser; if none
-      // works, the page asks for one.
-      wisp: "",
+      // Wisp server for Roblox API traffic. ?wisp=… or an address entered on
+      // the page is tried first; if it fails, this one is used.
+      wisp: "wss://c00lkiddtech.live/wisp/",
       sw: "sw.js",
       epoxy: "https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-transport@3.0.2/dist/index.mjs",
     };
