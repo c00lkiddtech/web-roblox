@@ -64,6 +64,35 @@ export function playUrl(base, { placeId, gameInstanceId }) {
   return url.href;
 }
 
+/**
+ * Games from the "Continue" sort of a discovery-api omni-recommendation
+ * answer (Roblox's home feed, signed in), in Roblox's order.
+ */
+export function continueFromRecommendations(json) {
+  const sort = (json?.sorts ?? []).find((x) => /continue/i.test(String(x?.topic ?? "")) || /continue/i.test(String(x?.topicId ?? "")));
+  if (!sort) return [];
+  const meta = json?.contentMetadata?.Game ?? {};
+  const seen = new Set();
+  return (sort.recommendationList ?? [])
+    .filter((r) => r?.contentType === "Game" && r.contentId && !seen.has(String(r.contentId)) && seen.add(String(r.contentId)))
+    .map((r) => {
+      const m = meta[String(r.contentId)] ?? {};
+      return {
+        universeId: String(r.contentId),
+        placeId: m.rootPlaceId ? String(m.rootPlaceId) : "",
+        name: m.name ? String(m.name) : "",
+        playing: Number.isFinite(m.playerCount) ? m.playerCount : null,
+        rating: ratingPercent(m.totalUpVotes, m.totalDownVotes),
+      };
+    });
+}
+
+/** Link to a creator's page on roblox.com. */
+export function creatorUrl(creator) {
+  if (!creator?.id) return "https://www.roblox.com/";
+  return creator.type === "Group" ? `https://www.roblox.com/communities/${creator.id}` : `https://www.roblox.com/users/${creator.id}/profile`;
+}
+
 const RECENT_KEY = "webblox:recent";
 /** Remembers a launched game (newest first, max 30). */
 export function rememberGame(storage, game) {
@@ -177,22 +206,70 @@ export function startLauncher({ root, relay, user, onSignIn, onSignOut }) {
     }
   }
 
+  let continueCache = null;
+  /** Roblox's own Continue list for the signed-in user ([] if unavailable). */
+  async function robloxContinue() {
+    if (!me) return [];
+    if (continueCache) return continueCache;
+    const json = await api("https://apis.roblox.com/discovery-api/omni-recommendation", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ pageType: "Home", sessionId: crypto.randomUUID(), supportedTreatmentTypes: ["SortlessGrid"] }),
+    });
+    let list = continueFromRecommendations(json);
+    // Fill in names/places the feed didn't include.
+    const missing = list.filter((g) => !g.name || !g.placeId).map((g) => g.universeId);
+    if (missing.length) {
+      const info = await api(`https://games.roblox.com/v1/games?universeIds=${missing.slice(0, 50).join(",")}`).catch(() => null);
+      const byId = new Map((info?.data ?? []).map((g) => [String(g.id), g]));
+      list = list.map((g) => {
+        const i = byId.get(g.universeId);
+        return i ? { ...g, name: g.name || i.name, placeId: g.placeId || String(i.rootPlaceId), playing: g.playing ?? i.playing } : g;
+      });
+    }
+    continueCache = list.filter((g) => g.placeId);
+    return continueCache;
+  }
+
+  /** Continue playing: Roblox's list when signed in, then games started here. */
+  async function continueGames() {
+    const fromRoblox = await robloxContinue().catch(() => []);
+    const seen = new Set(fromRoblox.map((g) => g.universeId));
+    const local = recentGames(localStorage).filter((g) => !seen.has(g.universeId)).map((g) => ({ ...g, rating: null, playing: null }));
+    return [...fromRoblox, ...local];
+  }
+
+  const gameCache = new Map();
+  async function gameDetails(universeId) {
+    if (gameCache.has(universeId)) return gameCache.get(universeId);
+    const [info, votes, media] = await Promise.all([
+      api(`https://games.roblox.com/v1/games?universeIds=${universeId}`),
+      api(`https://games.roblox.com/v1/games/votes?universeIds=${universeId}`).catch(() => null),
+      api(`https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${universeId}&countPerUniverse=10&defaults=true&size=768x432&format=Webp&isCircular=false`).catch(() => null),
+    ]);
+    const game = info?.data?.[0];
+    if (!game) throw new Error("Roblox has no game with that id");
+    const v = votes?.data?.[0];
+    const details = {
+      ...game,
+      upVotes: v?.upVotes ?? 0,
+      downVotes: v?.downVotes ?? 0,
+      shots: (media?.data?.[0]?.thumbnails ?? []).filter((t) => t.state === "Completed" && t.imageUrl).map((t) => t.imageUrl),
+    };
+    gameCache.set(universeId, details);
+    return details;
+  }
+
   // ---- pieces ----
 
   function tile(game) {
-    const href = playUrl(location.href, { placeId: game.placeId });
     const meta = el("span", { class: "tile-meta" });
     if (game.rating !== null && game.rating !== undefined) meta.append(html(`<span class="stat">${ICON.thumb}${game.rating}%</span>`));
     if (game.playing !== null && game.playing !== undefined) meta.append(html(`<span class="stat">${ICON.person}${fmt.format(game.playing)}</span>`));
-    return el("a", {
-      class: "tile",
-      href,
-      title: game.name,
-      onclick: () => rememberGame(localStorage, game),
-    },
-    el("span", { class: "tile-art" }, el("img", { alt: "", loading: "lazy", crossorigin: "anonymous", referrerpolicy: "no-referrer", dataset: { universe: game.universeId } })),
-    el("span", { class: "tile-name" }, game.name),
-    meta);
+    return el("a", { class: "tile", href: `#game/${game.universeId}`, title: game.name },
+      el("span", { class: "tile-art" }, el("img", { alt: "", loading: "lazy", crossorigin: "anonymous", referrerpolicy: "no-referrer", dataset: { universe: game.universeId } })),
+      el("span", { class: "tile-name" }, game.name || "…"),
+      meta);
   }
 
   function row(title, games, { seeAll, id } = {}) {
@@ -211,6 +288,7 @@ export function startLauncher({ root, relay, user, onSignIn, onSignOut }) {
   const grid = (games) => el("div", { class: "grid" }, games.map(tile));
   const note = (text) => el("p", { class: "note" }, text);
   const heading = (text, extra) => el("div", { class: "view-head" }, el("h1", {}, text), extra ?? null);
+  const backLink = () => el("button", { class: "back", type: "button", onclick: () => (history.length > 1 ? history.back() : (location.hash = "#home")) }, "‹ Back");
   const signInPill = () => el("button", { class: "pill", type: "button", onclick: signIn }, "Sign in to see your friends and favorites");
 
   // ---- views ----
@@ -261,8 +339,9 @@ export function startLauncher({ root, relay, user, onSignIn, onSignOut }) {
             el("div", { class: "friends-strip" }, friends.slice(0, 12).map(friendCard))));
         }
       }
-      const recent = recentGames(localStorage);
-      if (recent.length) blocks.push(row("Recently played", recent.map((g) => ({ ...g, rating: null, playing: null })), { seeAll: "#recent" }));
+      const cont = await continueGames();
+      if (seq !== viewSeq) return;
+      if (cont.length) blocks.push(row("Continue playing", cont.slice(0, 24), { seeAll: "#recent" }));
       try {
         const sorts = await loadSorts();
         if (seq !== viewSeq) return;
@@ -331,11 +410,130 @@ export function startLauncher({ root, relay, user, onSignIn, onSignOut }) {
       }
     },
 
-    async recent() {
-      const list = recentGames(localStorage);
-      const clear = list.length ? el("button", { class: "ghost", type: "button", onclick: () => { localStorage.removeItem(RECENT_KEY); route(); } }, "Clear") : null;
-      main.replaceChildren(heading("Recently played", clear), list.length ? grid(list.map((g) => ({ ...g, rating: null, playing: null }))) : note("Games you start here show up in this list."));
+    async recent(seq) {
+      main.replaceChildren(heading("Continue playing"), note("Loading…"));
+      const list = await continueGames();
+      if (seq !== viewSeq) return;
+      const hasLocal = recentGames(localStorage).length > 0;
+      const clear = hasLocal ? el("button", { class: "ghost", type: "button", onclick: () => { localStorage.removeItem(RECENT_KEY); route(); } }, "Clear this browser's history") : null;
+      const empty = me ? "Games you play show up here." : "Sign in to see the games you've played on Roblox. Games you start here show up too.";
+      main.replaceChildren(heading("Continue playing", clear), me ? null : signInPill(), list.length ? grid(list) : note(empty));
       fillIcons(main);
+    },
+
+    async game(seq, universeId) {
+      if (!/^\d{1,19}$/.test(universeId ?? "")) return views.home(seq);
+      main.replaceChildren(note("Loading game…"));
+      let g;
+      try {
+        g = await gameDetails(universeId);
+      } catch (err) {
+        main.replaceChildren(backLink(), note(`Couldn't load this game: ${err.message}`));
+        return;
+      }
+      if (seq !== viewSeq) return;
+      const placeId = String(g.rootPlaceId);
+      const play = (gameInstanceId) => {
+        rememberGame(localStorage, { universeId, placeId, name: g.name });
+      };
+      const playHref = playUrl(location.href, { placeId });
+
+      // Media: screenshots (or the icon when there are none).
+      const big = el("img", { alt: "", crossorigin: "anonymous", referrerpolicy: "no-referrer" });
+      const strip = el("div", { class: "media-strip" });
+      const show = (url, btn) => {
+        big.src = url;
+        for (const b of strip.children) b.classList.toggle("on", b === btn);
+      };
+      g.shots.forEach((url, i) => {
+        const b = el("button", { type: "button", "aria-label": `Screenshot ${i + 1}`, onclick: () => show(url, b) },
+          el("img", { alt: "", loading: "lazy", crossorigin: "anonymous", referrerpolicy: "no-referrer", src: url }));
+        strip.append(b);
+      });
+      const media = el("div", { class: "media" }, el("div", { class: "media-main" }, big), g.shots.length > 1 ? strip : null);
+      if (g.shots.length) show(g.shots[0], strip.children[0]);
+      else {
+        big.dataset.universe = universeId;
+        big.classList.add("as-icon");
+      }
+
+      const votes = g.upVotes + g.downVotes;
+      const rating = ratingPercent(g.upVotes, g.downVotes);
+      const side = el("div", { class: "game-side" },
+        el("h1", {}, g.name),
+        el("p", { class: "by" }, "By ",
+          el("a", { href: creatorUrl(g.creator), target: "_blank", rel: "noopener" }, g.creator?.name ?? "Unknown"),
+          g.creator?.hasVerifiedBadge ? el("span", { class: "verified", title: "Verified creator" }, "✔") : null),
+        rating !== null ? html(`<p class="game-rating"><span class="stat">${ICON.thumb}${rating}%</span><span class="votes">${fmt.format(votes)} votes</span></p>`) : null,
+        el("a", { class: "play-btn", href: playHref, onclick: () => play() }, html('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></svg>'), "Play"),
+        g.price ? el("p", { class: "game-note" }, `Paid access: ${fmt.format(g.price)} Robux`) : null,
+        el("a", { class: "game-ext", href: `https://www.roblox.com/games/${placeId}`, target: "_blank", rel: "noopener" }, "Open on roblox.com ↗"));
+
+      const date = (iso) => (iso ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "—");
+      const stats = [
+        ["Active", fmt.format(g.playing ?? 0)],
+        ["Favorites", fmt.format(g.favoritedCount ?? 0)],
+        ["Visits", fmt.format(g.visits ?? 0)],
+        ["Server size", String(g.maxPlayers ?? "—")],
+        ["Genre", g.genre_l1 || g.genre || "—"],
+        ["Created", date(g.created)],
+        ["Updated", date(g.updated)],
+      ];
+      const statList = el("dl", { class: "game-stats" }, stats.flatMap(([k, v]) => [el("div", {}, el("dt", {}, k), el("dd", {}, v))]));
+
+      const desc = el("p", { class: "desc clamp" }, (g.description ?? "").trim() || "No description.");
+      const more = el("button", { class: "ghost more", type: "button", onclick: () => {
+        const open = desc.classList.toggle("clamp");
+        more.textContent = open ? "Show more" : "Show less";
+      } }, "Show more");
+
+      const serverList = el("div", { class: "server-list" }, note("Loading servers…"));
+      const loadMore = el("button", { class: "ghost", type: "button", hidden: true }, "Load more servers");
+      let cursor = "";
+      async function loadServers(reset) {
+        if (reset) {
+          cursor = "";
+          serverList.replaceChildren(note("Loading servers…"));
+        }
+        loadMore.hidden = true;
+        try {
+          const u = new URL(`https://games.roblox.com/v1/games/${placeId}/servers/Public`);
+          u.searchParams.set("sortOrder", "Desc");
+          u.searchParams.set("excludeFullGames", "true");
+          u.searchParams.set("limit", "25");
+          if (cursor) u.searchParams.set("cursor", cursor);
+          const j = await api(u.href);
+          if (reset) serverList.replaceChildren();
+          const rows = (j?.data ?? []).filter((x) => x?.id).map((x) => {
+            const pct = x.maxPlayers ? Math.min(100, Math.round((x.playing / x.maxPlayers) * 100)) : 0;
+            return el("div", { class: "server" },
+              el("div", { class: "server-fill" }, el("span", { class: "server-count" }, `${x.playing ?? 0} / ${x.maxPlayers ?? "?"} players`), el("span", { class: "meter" }, el("span", { style: `width:${pct}%` }))),
+              el("span", { class: "server-ping" }, x.ping ? `${Math.round(x.ping)} ms` : ""),
+              el("a", { class: "join", href: playUrl(location.href, { placeId, gameInstanceId: x.id }), onclick: () => play(x.id) }, "Join"));
+          });
+          if (!rows.length && reset) serverList.replaceChildren(note("No open public servers right now. Press Play to start one."));
+          serverList.append(...rows);
+          cursor = j?.nextPageCursor ?? "";
+          loadMore.hidden = !cursor;
+        } catch (err) {
+          if (reset) serverList.replaceChildren(note(`Couldn't load servers: ${err.message}`));
+        }
+      }
+      loadMore.onclick = () => loadServers(false);
+
+      main.replaceChildren(el("div", { class: "game-page" },
+        backLink(),
+        el("div", { class: "game-hero" }, media, side),
+        statList,
+        el("section", { class: "about" }, el("h2", {}, "About"), desc, more),
+        el("section", { class: "servers" },
+          el("div", { class: "row-head" }, el("h2", {}, "Servers"), el("button", { class: "ghost", type: "button", onclick: () => loadServers(true) }, "Refresh")),
+          serverList, loadMore)));
+      requestAnimationFrame(() => {
+        if (desc.scrollHeight <= desc.clientHeight + 2) more.hidden = true;
+      });
+      fillIcons(main);
+      loadServers(true);
     },
 
     async search(seq, q) {
@@ -382,14 +580,24 @@ export function startLauncher({ root, relay, user, onSignIn, onSignOut }) {
     const q = search.elements.namedItem("q").value.trim();
     if (!q) return;
     const link = parseGameLink(q);
-    if (link) location.href = playUrl(location.href, link);
-    else location.hash = `#search/${encodeURIComponent(q)}`;
+    if (!link) {
+      location.hash = `#search/${encodeURIComponent(q)}`;
+      return;
+    }
+    if (link.gameInstanceId) {
+      location.href = playUrl(location.href, link);
+      return;
+    }
+    api(`https://apis.roblox.com/universes/v1/places/${link.placeId}/universe`)
+      .then((j) => (j?.universeId ? (location.hash = `#game/${j.universeId}`) : (location.href = playUrl(location.href, link))))
+      .catch(() => (location.href = playUrl(location.href, link)));
   });
 
   async function signIn() {
     try {
       me = await onSignIn();
       sortsCache = null;
+      continueCache = null;
       renderUser();
       route();
     } catch {}
@@ -404,7 +612,7 @@ export function startLauncher({ root, relay, user, onSignIn, onSignOut }) {
     const menu = el("div", { class: "menu", hidden: true },
       el("span", { class: "menu-who" }, `@${me.name}`),
       el("a", { href: `https://www.roblox.com/users/${me.id}/profile`, target: "_blank", rel: "noopener" }, "Profile on roblox.com ↗"),
-      el("button", { type: "button", onclick: () => { onSignOut(); me = null; renderUser(); route(); } }, "Sign out"));
+      el("button", { type: "button", onclick: () => { onSignOut(); me = null; continueCache = null; renderUser(); route(); } }, "Sign out"));
     const btn = el("button", { class: "me", type: "button", "aria-haspopup": "true", onclick: () => (menu.hidden = !menu.hidden) },
       el("img", { alt: "", crossorigin: "anonymous", referrerpolicy: "no-referrer", dataset: { user: String(me.id) } }),
       el("span", {}, me.displayName ?? me.name));

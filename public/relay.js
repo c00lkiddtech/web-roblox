@@ -118,15 +118,27 @@ export class Relay {
     }
   }
 
-  /** fetch()-shaped helper for the page's own Roblox API calls. */
+  /**
+   * fetch()-shaped helper for the page's own Roblox API calls. Handles
+   * Roblox's CSRF check: a signed-in POST/PATCH/DELETE without a valid
+   * x-csrf-token comes back 403 with a fresh token, and is sent once more.
+   */
   async fetch(url, init = {}) {
+    const method = (init.method || "GET").toUpperCase();
     const headers = [...new Headers(init.headers ?? {})];
     let body = null;
     if (init.body !== undefined && init.body !== null) {
       body = await new Response(init.body).arrayBuffer();
       if (typeof init.body === "string" && !headers.some(([k]) => k === "content-type")) headers.push(["content-type", "application/json"]);
     }
-    const r = await this.send({ url: String(url), method: init.method, headers, body });
+    const writes = method !== "GET" && method !== "HEAD";
+    const withToken = () => (writes && this.csrf ? [...headers.filter(([k]) => k !== "x-csrf-token"), ["x-csrf-token", this.csrf]] : headers);
+    let r = await this.send({ url: String(url), method, headers: withToken(), body });
+    const fresh = r.headers.find(([k]) => k === "x-csrf-token")?.[1];
+    if (writes && r.status === 403 && fresh && fresh !== this.csrf) {
+      this.csrf = fresh;
+      r = await this.send({ url: String(url), method, headers: withToken(), body });
+    }
     const nullBody = r.status === 204 || r.status === 205 || r.status === 304;
     return new Response(nullBody ? null : r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
   }
